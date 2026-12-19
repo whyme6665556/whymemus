@@ -21,14 +21,108 @@ def load_tracks():
 
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+
+        return data if isinstance(data, list) else []
+
+    except Exception as e:
+        print("Ошибка чтения tracks.json:", e)
         return []
 
 
 def save_tracks(tracks):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    temp_file = DATA_FILE + ".tmp"
+
+    with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(tracks, f, ensure_ascii=False, indent=2)
+
+    os.replace(temp_file, DATA_FILE)
+
+
+def send_message(chat_id, text):
+    if not BOT_TOKEN:
+        return
+
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": text
+            },
+            timeout=15
+        )
+    except Exception as e:
+        print("Ошибка отправки сообщения:", e)
+
+
+def get_audio(message):
+    audio = message.get("audio")
+
+    if audio:
+        return audio
+
+    document = message.get("document") or {}
+
+    mime = document.get("mime_type", "").lower()
+    filename = document.get("file_name", "").lower()
+
+    audio_extensions = (
+        ".mp3", ".m4a", ".aac", ".flac",
+        ".wav", ".ogg", ".opus", ".wma"
+    )
+
+    if mime.startswith("audio/") or filename.endswith(audio_extensions):
+        return document
+
+    return None
+
+
+def save_track(message):
+    audio = get_audio(message)
+
+    if not audio:
+        return False
+
+    file_id = audio.get("file_id")
+
+    if not file_id:
+        return False
+
+    filename = audio.get("file_name", "")
+    title = (
+        audio.get("title")
+        or message.get("caption")
+        or filename
+        or "неизвестный трек"
+    )
+
+    track = {
+        "id": str(file_id),
+        "title": title,
+        "artist": audio.get("performer", "wmm"),
+        "duration": audio.get("duration", 0),
+        "file_name": filename,
+        "message_id": message.get("message_id", 0),
+        "date": message.get("date", 0)
+    }
+
+    with lock:
+        tracks = load_tracks()
+
+        tracks = [
+            t for t in tracks
+            if t.get("id") != track["id"]
+        ]
+
+        tracks.insert(0, track)
+        tracks = tracks[:500]
+
+        save_tracks(tracks)
+
+    print("Сохранён трек:", title)
+
+    return True
 
 
 @app.route("/")
@@ -50,52 +144,39 @@ def webhook():
 
     update = request.get_json(silent=True) or {}
 
+    # Новые публикации в канале
     message = update.get("channel_post")
+
+    # Обычные сообщения боту, в том числе пересланные старые песни
+    if not message:
+        message = update.get("message")
 
     if not message:
         return jsonify({"ok": True})
 
-    audio = message.get("audio")
+    chat = message.get("chat") or {}
+    chat_id = message.get("chat_id") or chat.get("id")
 
-    if not audio:
-        document = message.get("document") or {}
+    text = (message.get("text") or "").strip()
 
-        if document.get("mime_type", "").startswith("audio/"):
-            audio = document
-
-    if not audio:
+    if text.startswith("/start"):
+        send_message(
+            chat_id,
+            "Привет! 🎵\n\n"
+            "Перешли мне старую песню из канала @wmmsh, "
+            "и она добавится в библиотеку WMM Music.\n\n"
+            "Новые песни из канала будут добавляться автоматически."
+        )
         return jsonify({"ok": True})
 
-    title = (
-        audio.get("title")
-        or message.get("caption")
-        or audio.get("file_name")
-        or "неизвестный трек"
-    )
+    saved = save_track(message)
 
-    track = {
-        "id": str(audio["file_id"]),
-        "title": title,
-        "artist": audio.get("performer", "wmm"),
-        "duration": audio.get("duration", 0),
-        "file_name": audio.get("file_name", ""),
-        "message_id": message.get("message_id", 0),
-        "date": message.get("date", 0)
-    }
-
-    with lock:
-        tracks = load_tracks()
-
-        tracks = [
-            t for t in tracks
-            if t.get("id") != track["id"]
-        ]
-
-        tracks.insert(0, track)
-
-        tracks = tracks[:500]
-
-        save_tracks(tracks)
+    # Подтверждение в личке, если пользователь переслал песню
+    if saved and chat.get("type") == "private":
+        send_message(
+            chat_id,
+            "🎵 Песня добавлена в библиотеку WMM Music!"
+        )
 
     return jsonify({"ok": True})
 
@@ -110,9 +191,7 @@ def stream_track(file_id):
     if not BOT_TOKEN:
         return "Bot token not configured", 500
 
-    info_url = (
-        f"https://api.telegram.org/bot{BOT_TOKEN}/getFile"
-    )
+    info_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile"
 
     try:
         info = requests.get(
@@ -160,7 +239,8 @@ def stream_track(file_id):
             headers=response_headers
         )
 
-    except Exception:
+    except Exception as e:
+        print("Ошибка стриминга:", e)
         return "Streaming error", 502
 
 
@@ -170,3 +250,7 @@ def health():
         "status": "online",
         "tracks": len(load_tracks())
     })
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=10000)
